@@ -6,12 +6,52 @@ RAVEN is a senior capstone project developing a programmable INT8 neural process
 
 The goal is to execute multiple supported model graphs using one FPGA bitstream and one runtime binary. Intended applications include audio anomaly detection, keyword spotting, and visual wake-word person detection, with inference performed locally on the board.
 
-**Current status.** The INT8 pipeline runs a preloaded GEMM on the Ultra96-V2. The board wrapper connects the NPU to BRAM and exposes command registers and OUT0 readback through JTAG AXI4-Lite. The live `normal_8x16x8` fixture passed all 14 smoke checks and matched 64/64 INT8 output bytes. [Board test instructions](hw/README.md#run-the-full-board-test) · [Live board evidence](evidence/vivado/board-prototype/live-gemm/results.json)
+**Current status: M2 physical FPGA design prototype successfully demonstrated on the Ultra96-V2.** The integrated RAVEN datapath executes one resident INT8 GEMM tile using preloaded BRAM operands, command control, an 8×8 compute array, requantization and buffered INT8 result storage. The board wrapper connects the NPU backing-bank ports to physical BRAM banks and exposes command registers and OUT0 readback through AXI4-Lite.
 
+Physical board validation at 50 MHz passed all 14 AXI smoke checks and produced 64/64 matching INT8 output bytes against an independent golden reference. Dynamic operand loading, DMA, RISC-V firmware, multi-tile execution, full-model inference and optimization toward the final 100 MHz target remain future work.
+
+## M2 physical prototype results
+
+| Check | Verified result |
+|---|---|
+| Platform | Ultra96-V2 |
+| Operating frequency | 50 MHz |
+| GEMM dimensions | M=8, K=16, N=8 |
+| AXI smoke checks | 14/14 passed |
+| Command completion | DONE_SEQ=1 matched the issued GEMM |
+| INT8 output | 64/64 bytes matched; zero mismatches |
+| Output integrity | Golden and captured SHA-256 hashes matched |
+| Routed setup slack | +7.202 ns |
+| Routed hold slack | +0.007 ns |
+
+Vivado generates the MEMORY bitstream with preloaded ACT, WGT and PARAM BRAM images. XSDB programs the FPGA, initializes the processing system and releases fabric reset. The host stages the command registers over JTAG, issues START, polls completion and reads 16 aligned 32-bit words from OUT0 after DONE. The captured 64-byte tile is compared against the independent INT8 golden reference. See [hardware setup and build instructions](hw/README.md) and the [physical board evidence directory](evidence/vivado/board-prototype/live-gemm/).
+
+The initial physical image stalled while waiting for ACT0. Diagnostic tracing identified invalid activation addressing and subsequently an out-of-range OUT0 write address. The fixes registered activation row/block addresses, separated writeback address additions from the DSP multiplier and checked the full AXI address before local decode. A corrected physical run and repeat run produced the matching output. SOFT_RESET recovered the stalled controller.
+
+These results establish functional feasibility for one fixed resident GEMM, not production throughput or full-model inference.
+
+## Implemented M2 architecture
+
+```mermaid
+flowchart TD
+    HOST["Host PC / Tcl / XSDB"] <-->|"USB / JTAG"| AXI["AXI4-Lite bridge"]
+    AXI <-->|"Registers and status"| CTRL["Command control"]
+    CTRL -->|"START"| GEMM["8x8 GEMM core"]
+    BRAM["Preloaded ACT/WGT/PARAM BRAM"] --> BUF["Native staging buffers / adapters"]
+    BUF --> GEMM
+    BUF -->|"Quantization parameters"| RQ["Requantization / clamp"]
+    GEMM -->|"INT32 results and tags"| RQ
+    RQ -->|"INT8 results"| WR["Result writer / output buffer"]
+    WR -->|"Byte-strobed writes"| OUT["OUT0 BRAM"]
+    WR -->|"Final accepted write"| CTRL
+    OUT -->|"Read-only output window"| AXI
+```
+
+Internal bank ports exchange aligned 128-bit words using ready/valid. The writer commits INT8 results with byte strobes, and command retirement follows successful final writeback. The host observes status and pass/fail feedback through the Tcl console. The RISC-V runtime and DMA are not part of this demonstrated configuration.
 
 ## Pre-alpha verification results
 
-The runtime-integrity build passes the connected regression, hardware fault/
+The runtime-integrity build passes the connected regression, RTL fault/
 recovery tests, compute/operator regressions and FPGA block synthesis. The
 earlier [merged-build sweep](evidence/questa/final-prealpha/results.json) records
 the standalone golden matrix on the unchanged native buffers and compute RTL.
@@ -47,10 +87,9 @@ It does not correct data, cover all even-bit changes, authenticate inputs, or
 protect backing data before capture/after commit. Previously committed output
 bytes are not rolled back; the failed destination must be discarded and recomputed.
 
-The Ultra96-V2 wrapper connects the same NPU to the backing-bank BRAM for the
-preloaded GEMM demo. Processor and DMA integration and full-model execution
-remain future work. In simulation the buffered staging path takes 786 busy cycles
-for the normal tile and the direct path takes 146. [FPGA readiness review](docs/reviews/RAVEN_BOARD_READINESS_REVIEW.md) · [Live board transcript](evidence/vivado/board-prototype/live-gemm/board_test.log)
+The integrated datapath has progressed from pre-alpha RTL verification to physical FPGA validation. The M2 board wrapper connects physical BRAM banks to the exposed backing-bank ports of `raven_npu_top`; the standalone NPU block synthesis results above do not include the complete board design. Routed timing and resident GEMM execution have been validated at 50 MHz.
+
+The staging path adds substantial latency: the pre-alpha normal tile takes 786 busy cycles versus 146 on the direct path. These are simulation cycle measurements, not measured physical throughput. Optimized tile reuse, DMA, RISC-V integration, full-model execution and timing optimization remain future work. See the historical [FPGA readiness review](docs/reviews/RAVEN_BOARD_READINESS_REVIEW.md).
 
 ## Documentation and ownership
 
@@ -60,9 +99,9 @@ for the normal tile and the direct path takes 146. [FPGA readiness review](docs/
 | Requantization, activation, pooling, element-wise Add, and operator verification | Quan | [NPU operators and datapath support](docs/NPU_Operators_Research.md); [requantization implementation](rtl/operators/README.md) |
 | BRAM organization, memory interfaces, DMA, and memory verification | Taylor | [Memory-system research](docs/RAVEN_Memory_System_Research.md); [memory buffers](rtl/memory/README.md) |
 | RISC-V integration, MMIO, control, and runtime | Nahjay | [RISC-V integration and runtime](docs/RISCV_Research.md) |
-| Model analysis/export, tensor extraction, and golden-reference generation | Jackie | [Quantized-model research](docs/Quantized_Models.md); [golden fixtures and GEMM verification](evidence/prealpha/compute/README.md) |
+| Model analysis/export, tensor extraction, golden-reference generation, subsystem verification and integration testing | Jackie | [Quantized-model research](docs/Quantized_Models.md); [golden fixtures and GEMM verification](evidence/prealpha/compute/README.md) |
 
-The research documents describe proposed behavior and identify implemented subsets. Full-system implementation and model-quality validation remain future work. [Shared interface contract](docs/interfaces/RAVEN_INTERFACE_CONTRACT.md) · [Project plan](docs/PROJECT_PLAN.md)
+The research documents describe broader proposed behavior and identify implemented subsets. The [shared interface contract](docs/interfaces/RAVEN_INTERFACE_CONTRACT.md) defines the operand, DMA, mailbox, constant-format, and recovery baseline. The [project plan](docs/PROJECT_PLAN.md) holds shared acceptance goals and milestones. Production-system implementation, routed timing at the final target frequency and model-quality evidence remain to be collected; standalone simulation instructions are linked below.
 
 Use [docs/RAVEN_Memory_System_Research.md](docs/RAVEN_Memory_System_Research.md)
 for the current memory proposal and [the revised draft sections](docs/drafts/RAVEN_Design_Draft_Revised_Memory_DMA_Sections.md)
@@ -76,13 +115,13 @@ synthesis estimates, memory-path cycle measurements and remaining board work for
 [the buffered integration in PR #4](https://github.com/michaelgirg/raven/pull/4).
 Its results apply to the pinned PR revision and do not establish a working board build.
 
-| Area | Implemented and tested | Connection still needed |
+| Area | Implemented and tested | Remaining work |
 |---|---|---|
-| Compute — Michael | Resident INT8 GEMM microtile; connected to control, buffered operands and INT8 storage; reset/backpressure/error tests | Production physical-bank connection and broader operation support |
-| Memory — Taylor | Native buffers and BRAM backing banks exercised in simulation and on the Ultra96-V2 | Production memory ownership, DMA and efficient tile reuse |
-| Operators — Quan | One-lane INT32-to-INT8 requantization/clamp with per-channel PARAM delivery and OUT0 storage | Broader operators |
-| Goldens — Jackie | Reproducible fixtures, byte comparator and three extra INT32 GEMM cases | Fixtures for overflow/bad-pitch errors (currently derived in the integration exporter) |
-| Control — Nahjay | Register block, single-command FSM, AXI4-Lite JTAG bridge, command driver and T1–T16 integration tests | Generated CSRs, command queue, bank-state interlock and RISC-V firmware |
+| Compute — Michael | Resident INT8 GEMM microtile; integrated control, buffered operands, INT32 accumulation and physical FPGA execution; reset/backpressure/error tests; board addressing fixes | Larger workloads, convolution, K-chunk continuation and performance optimization |
+| Memory — Taylor | Activation, weight, parameter and output buffers; physical BRAM bank aggregate; standalone and integrated tests; board-backed storage | DMA, dynamic operand loading, bank ownership and efficient tile reuse |
+| Operators — Quan | One-lane INT32-to-INT8 requantization/clamp; per-channel PARAM delivery, rounding, saturation and integrated physical output storage | Broader operators and output throughput optimization |
+| Verification and model tooling — Jackie | Model evaluation, AD01 tensor extraction, independent Python goldens, GEMM/buffer/operator verification, adapter checks and AXI GEMM readback testbench | Layer/model-level fixtures, DMA verification and expanded end-to-end regression coverage |
+| Control — Nahjay | Register block, single-command FSM, AXI4-Lite bridge, integrated NPU datapath, Vivado board wrapper and board fixture regression | Command queue, bank-state interlocks, RISC-V firmware and runtime integration |
 
 Compute's operand frontend requests 128-bit words with bank-local byte offsets.
 The [memory adapters](rtl/memory/README.md#pre-alpha-pipeline-adapters) refill native
@@ -96,10 +135,9 @@ The operator tail uses the compute column tag to select multiplier and shift
 from canonical PARAM records; output zero-point and clamp remain command fields.
 Backpressure propagates through the complete path, and DONE follows the final
 committed OUT0 write. The small native buffers are transient staging, while the architectural
-ACT/WGT/PRM/OUT capacities are provided by a synthesizable backing aggregate in
-simulation and in the MEMORY board wrapper. The Ultra96-V2 demo uses preloaded
-operands and met routed timing at 50 MHz. Production bank ownership, host loading
-and DMA are planned. [Live board evidence](evidence/vivado/board-prototype/live-gemm/results.json)
+ACT/WGT/PRM/OUT capacities are backed by synthesizable BRAM banks. The M2 board
+wrapper connects those banks to the NPU backing-bank ports and exposes OUT0
+readback. Physical operation has been validated for the resident GEMM at 50 MHz.
 
 ## Proposed system architecture
 
@@ -249,19 +287,16 @@ exhaustive proof of every possible sequence.
   rejected for overflow. `result_done` follows INT32 acceptance or rejection.
   System retirement still requires actual downstream storage and successful
   bank transitions.
-- The command driver, memory responders and scoreboard are simulation stand-ins.
-  Teammates retain production responsibility for RISC-V/CSR, physical BRAM/DMA,
-  requantization/INT8 storage and model export.
-- No synthesis, DSP inference/resource measurement, routed timing, board test or
-  full-model inference is claimed. The 10 ns simulation clock is stimulus.
+- Standalone compute tests use simulated command drivers, memory responders and scoreboards. The integrated M2 board prototype uses physical BRAM-backed storage and host-driven AXI4-Lite control.
+- The standalone test results above are simulation evidence; the 10 ns simulation clock is stimulus. Integrated physical GEMM execution and routed timing have separately been validated at 50 MHz. Broader workloads, production-frequency timing closure and full-model inference remain outstanding.
 
 ## Control pre-alpha and integration
 
 The pre-alpha control block accepts one command at a time over a small register bus,
 validates it, launches it on the compute core and reports completion only after the INT8
-results are stored. A simulation top connects control, Michael's unmodified GEMM core,
+results are stored. The pre-alpha simulation top connects control, Michael's GEMM core,
 Quan's requantization/clamp block and an INT8 result writer. A testbench command driver
-stands in for the RISC-V. The design decisions are in the
+stands in for the RISC-V. The M2 board wrapper adds the AXI4-Lite bridge and physical BRAM backing to this integrated datapath. The original design decisions are in the
 [control plan](docs/plans/nahjay_control_integration_prealpha.md).
 
 | Design file | What it does |
@@ -308,8 +343,7 @@ Implemented behavior:
 
 Differences from the full [§5–§6 control design](docs/RISCV_Research.md):
 
-- A plain register bus instead of AXI4-Lite and the generated CSR. The offsets and field
-  layouts are the same.
+- The internal register block uses a plain register bus; the M2 board wrapper exposes it through AXI4-Lite. The generated CSR remains proposed. The offsets and field layouts follow the existing register contract.
 - Queue depth 1, so `STATUS.Q_FULL` is set while a command is active. FETCH and WAIT_DEP
   are never entered.
 - No bank states. RELEASE flags are accepted and ignored. OUT1 is absent.
@@ -328,9 +362,9 @@ python tests/rtl/integration/run_questa.py --tests T1,T4
 Questa is located the same way as for the compute runner (`--questa-bin`, QUESTA_BIN or
 PATH). The runner checks that immediate and concurrent assertions execute, compiles the
 compute, control, memory, operator and top RTL with the integration testbench, exports fixtures
-from `tests/vectors/prealpha/`, and runs T1–T15. It then checks every dumped INT8 result
+from `tests/vectors/prealpha/`, and runs the integration suite (T1–T16 in the runtime-integrity validation). It then checks every dumped INT8 result
 again with `tools/goldens/compare_prealpha.py`. The default `USE_TILE_BUFFERS=1` path
-uses the real native buffers. A full run also repeats T1–T15 with
+uses the real native buffers. The direct-reference run also exercises the suite with
 `USE_TILE_BUFFERS=0`, compares both configurations byte for byte, and exercises
 adapter address reuse, held responses, all output byte lanes, sparse/full strobes
 and reset cancellation. Output goes to a fresh directory under
@@ -361,18 +395,15 @@ See the [source-hash/result report](evidence/questa/integration/results.json),
 
 ### Control limitations
 
-- Everything listed as out of scope in the [plan](docs/plans/nahjay_control_integration_prealpha.md#9-out-of-scope-document-as-known-limitations):
-  the command queue, the bank-state interlock, ABORT/ZERO_LOCAL, AXI4-Lite, multi-tile and
-  K-chunk commands, DMA, the RISC-V and firmware, complete-system synthesis and routed timing.
-- The testbench connects the synthesizable full-capacity bank aggregate, but
-  `raven_npu_top` still exposes external bank ports. The connected native buffers
-  stage each transaction and add latency; they do not implement DMA, ownership
-  interlocks or an optimized tile-prefetch/reuse path.
-- The core has no timeout, so a memory that never responds hangs the command until
-  SOFT_RESET.
-- Control does not range-check Q_SHIFT or Q_MULT. Values outside the TFLM range
-  (`-31 ≤ shift ≤ 30`, multiplier ≥ 0) are caught only by a simulation assertion in
-  `raven_requant`.
+- Only one command can be active at a time. The proposed multi-entry command queue and bank-state interlocks remain unimplemented.
+- The M2 board wrapper exposes the NPU register block through AXI4-Lite. Generated CSR integration, RISC-V firmware and runtime remain future work.
+- ABORT/ZERO_LOCAL, multi-tile execution, K-chunk continuation and DMA are not implemented.
+- Native buffers stage individual transactions but do not provide optimized tile prefetching or reuse.
+- The core has no autonomous timeout, so a memory that never responds hangs the command until SOFT_RESET.
+- Control does not range-check Q_SHIFT or Q_MULT. Values outside the TFLM range (`-31 ≤ shift ≤ 30`, multiplier ≥ 0) are caught only by a simulation assertion in `raven_requant`.
+- The physical prototype is validated at 50 MHz with preloaded operands. Dynamic loading, broader workloads and timing closure at the final target require further testing.
+
+The original pre-alpha scope and limitations are recorded in the [control plan](docs/plans/nahjay_control_integration_prealpha.md#9-out-of-scope-document-as-known-limitations).
 
 ## Initial design targets
 
@@ -382,7 +413,7 @@ See the [source-hash/result report](evidence/questa/integration/results.json),
 | Control processor | RISC-V soft processor; MicroBlaze V proposed, pending integration review |
 | Initial compute array | 8×8, or 64 scalar MACs; larger configurations evaluated later |
 | Numerical formats | Signed INT8 activations/weights; architectural INT32 accumulation with validated ranges |
-| Clock and timing | At least 100 MHz; non-negative routed timing slack |
+| Clock and timing | At least 100 MHz; non-negative routed timing slack (M2 demonstrated 50 MHz) |
 | Result interface | One lane for functional bring-up; four lanes as an evaluation configuration; target II=1 |
 | Control interface | 32-bit MMIO over AXI4-Lite |
 | DMA path | Proposed 128-bit memory-mapped and stream paths at nominal 100 MHz, subject to connectivity and timing |
@@ -439,7 +470,9 @@ Benchmarks will report inference latency, useful MAC activity, input/output stal
 |---|---|
 | Architecture and requirements | Review subsystem contracts, core/tool choices, operator scope, model candidates, and acceptance criteria |
 | Independent subsystem development | Implement and verify compute, output operators, memory/DMA, control/runtime, and model tooling |
-| First integration | Run synthetic GEMM/Conv workloads across the integrated control, compute, and memory paths |
+| Pre-alpha integration — demonstrated | Run synthetic resident GEMM workloads across integrated control, compute and memory paths |
+| M2 physical FPGA prototype — demonstrated | Execute one preloaded resident GEMM on Ultra96-V2 with matching INT8 readback |
+| Production integration — planned | Add dynamic operand loading, DMA, RISC-V control, bank ownership and broader workload support |
 | Real-model execution | Bring up AD01, then evaluate additional models and fallback costs against golden references |
 | Beta | Demonstrate the agreed core features and selected models; collect baseline measurements |
 | Optimization and handoff | Improve bottlenecks, complete verification, document limits, and test reproducible setup |
@@ -456,16 +489,16 @@ FPGA resources, memory ports/bandwidth, timing closure, unsupported operators, q
 
 ```text
 raven/
-├── .github/            # Host verification workflow and CI notes
+├── .github/            # Future CI workflow definitions
 ├── configs/            # Future design, model-export, and simulation presets
 ├── data/               # Local raw/processed datasets; contents ignored by Git
 ├── docs/               # Research, decisions, interface contracts, diagrams, and guides
-├── evidence/           # Simulation results, verification notes and screenshots
-├── rtl/                # Compute, memory buffers, INT8 tail, pre-alpha control and NPU top
+├── evidence/           # Simulation and physical FPGA results, verification notes and screenshots
+├── rtl/                # Compute, memory, INT8 tail, control, NPU top and board interfaces
 ├── hw/                 # Vivado Tcl, constraints, IP configuration and board setup
 ├── software/           # Future firmware, runtime, drivers, HAL, and host tests
 ├── tools/              # Golden-fixture tools; future model export and register generation
-├── tests/              # Standalone RTL tests, goldens and the pre-alpha integration test
+├── tests/              # Standalone RTL tests, goldens, integration and board tests
 ├── benchmarks/         # Future workload definitions and measured result summaries
 ├── models/             # Five original candidate quantized TFLite models
 ├── third_party/        # Future explicitly vendored upstream dependencies
@@ -473,7 +506,6 @@ raven/
 └── README.md
 ```
 
-Area READMEs describe current implementations and planned work. The command queue,
-DMA, runtime and full-system integration remain future work. [Directory map and ownership](docs/REPOSITORY_STRUCTURE.md) · [Host verification](.github/AUTOMATION.md)
+See the [full directory map and ownership guide](docs/REPOSITORY_STRUCTURE.md) for where each teammate's work belongs. Area READMEs describe current implementations and planned work; [automation notes](.github/AUTOMATION.md) cover future CI. `.gitkeep` files retain empty implementation folders in Git. The M2 board wrapper integrates physical BRAM banks for the resident GEMM. The command queue, DMA, runtime and production-system integration remain future work.
 
-Generated products belong under the Git-ignored `build/` directory. See the compute run instructions in this README; additional build instructions will accompany their corresponding implementations.
+Generated products belong under the Git-ignored `build/` directory. See the compute and integration run instructions in this README and [hardware build and board setup instructions](hw/README.md).
